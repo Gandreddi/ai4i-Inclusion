@@ -8,9 +8,13 @@ with context attributes (userId, tenantId) from ai4i_core.context.
 import time
 import logging
 from contextlib import asynccontextmanager, contextmanager
+from typing import Optional
 
+from fastapi import Request
 from opentelemetry import trace, context as otel_context
 from opentelemetry.trace import StatusCode
+
+from trace.tracing_headers import get_tracing_attributes
 
 logger = logging.getLogger(__name__)
 
@@ -130,24 +134,31 @@ def finalize_span(span, attributes: dict, *, error=None, ok: bool = False) -> No
 
 
 @asynccontextmanager
-async def traced_inference(payload: dict, task_name: str, logger_: logging.Logger):
+async def traced_inference(
+    payload: dict,
+    task_name: str,
+    logger_: logging.Logger,
+    request: Optional[Request] = None,
+):
     """
     The 'ai-inference' span around an inference call, built on traced_span.
 
-    Yields a mutable attrs dict pre-seeded with input_type; the wrapped code
-    fills in input_tokens / output_tokens / output_type as they become known.
+    Yields a mutable attrs dict pre-seeded from ObservabilityMiddleware
+    ``X-Tracing-*`` headers. The wrapped code fills in output_tokens /
+    output_type after inference completes — the only attributes Trace derives
+    locally because they are not available until inference finishes.
     On failure token counts are zeroed and the error is logged with traceback.
 
     Single definition shared by the base run_inference and TTS's override —
     keep span attribute changes here only.
     """
-    from trace.span_attributes import get_input_type
-
     def _zero_tokens(attrs, exc):
         logger_.error(f"{task_name}: inference failed: {exc}", exc_info=True)
         attrs["input_tokens"] = 0
         attrs["output_tokens"] = 0
         return attrs
+
+    tracing = get_tracing_attributes(request)
 
     with traced_span(
         "ai-inference", classify_status=True, mark_ok=False, error_attrs=_zero_tokens
@@ -158,13 +169,30 @@ async def traced_inference(payload: dict, task_name: str, logger_: logging.Logge
         # ID (0x…) rather than the correlation ID, making it invisible in the UI.
         attrs.update(get_context_attributes())
         attrs.update({
-            "input_type": get_input_type(payload),
+            "input_type": tracing.get("input_type", "unknown"),
             "output_type": "unknown",
-            "input_tokens": 0,
+            "input_tokens": tracing.get("input_tokens", 0),
             "output_tokens": 0,
             # For trace/observability only — the PPU consumer's LLM/non-LLM
             # billing decision reads mm_services.task_type instead (via
             # get_service_pricing), not this span attribute.
-            "task_type": task_name.lower(),
+            "task_type": tracing.get("task_type") or task_name.lower(),
         })
-        yield attrs
+        for passthrough_key in (
+            "service_id",
+            "service_type",
+            "source_lang",
+            "target_lang",
+            "characters",
+            "audio_seconds",
+            "ner_tokens",
+            "ocr_characters",
+            "ocr_image_kb",
+        ):
+            value = tracing.get(passthrough_key)
+            if value is not None and value != "":
+                attrs[passthrough_key] = value
+        try:
+            yield attrs
+        except Exception:
+            raise

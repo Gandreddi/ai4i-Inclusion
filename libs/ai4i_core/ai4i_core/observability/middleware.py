@@ -1,19 +1,20 @@
 """
 Middleware for AI4ICore Observability Plugin.
 
-Handles request tracking, path-based service detection, and Prometheus metric
-emission. Tenant is read from the gateway-injected ``X-Tenant-Id`` header
-(set by ``auth-service /validate``) — this middleware does NOT decode JWTs and
-does NOT open OpenTelemetry spans.
+Handles request tracking, path-based service detection, payload analysis, and
+Prometheus metric emission. Tenant is read from the gateway-injected
+``X-Tenant-Id`` header (set by ``auth-service /validate``) — this middleware
+does NOT decode JWTs and does NOT open OpenTelemetry spans.
+
+For JSON inference requests, payload analysis runs **before** ``call_next``.
+Pre-computed attributes are injected as ``X-Tracing-*`` request headers for
+downstream tracing layers and stored on ``request.state`` for post-response
+Prometheus emission.
 """
 import asyncio
-import base64
-import io
 import json
 import logging
-import re
 import time
-import wave
 from typing import Any, Dict, Optional, Tuple
 
 from fastapi import Request
@@ -21,25 +22,63 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
 from .config import PluginConfig
+from .inference_tasks import (
+    BODY_METRIC_SERVICE_TYPES,
+    INFERENCE_JSON_PATH_HINTS,
+    PayloadMetricEmission,
+    SERVICE_TYPE_METRIC_EMISSIONS,
+    service_type_from_path,
+)
 from .metrics import MetricsCollector
+from .payload_analysis import analyze_payload, build_observability_metrics
+from .tracing_headers import inject_tracing_headers, is_empty_tracing_value
 
 logger = logging.getLogger(__name__)
 
 
-# Service types whose request bodies carry payload-size metrics worth
-# extracting. Membership check is O(1). LLM is handled separately because its
-# token counts come from the response (vLLM `usage` block), not the request.
-_BODY_METRIC_SERVICES = frozenset({
-    "tts", "translation", "asr", "ocr", "transliteration",
-    "language_detection", "audio_lang_detection",
-    "speaker_diarization", "language_diarization", "ner",
-})
+def _has_llm_metrics(trace_metrics: Optional[Dict[str, Any]]) -> bool:
+    if not trace_metrics:
+        return False
+    return bool(
+        trace_metrics.get("llm_prompt_tokens")
+        or trace_metrics.get("llm_completion_tokens")
+        or trace_metrics.get("llm_total_tokens")
+    )
 
-# Body parsing is gated on the request path — only inference endpoints carry
-# the structured payloads we extract from. Matches `/inference` as a path
-# segment (followed by `/` or end-of-path), so it picks up both the unified
-# `/api/v1/inference` endpoint and dedicated `…/nmt/inference` style paths.
-_INFERENCE_PATH_RE = re.compile(r"/inference(?:/|$)")
+
+def _coerce_metric_value(value_kwarg: str, raw: Any) -> Any:
+    if value_kwarg in ("audio_seconds", "image_size_kb"):
+        return float(raw)
+    return int(raw)
+
+
+def _emit_payload_metrics(
+    collector: MetricsCollector,
+    trace_metrics: Dict[str, Any],
+    emissions: Tuple[PayloadMetricEmission, ...],
+    *,
+    source_lang: str,
+    target_lang: str,
+    tenant: str,
+    service_id: str,
+) -> None:
+    """Emit Prometheus payload metrics from a pre-computed trace_metrics snapshot."""
+    for emission in emissions:
+        raw = trace_metrics.get(emission.metric_field)
+        if is_empty_tracing_value(raw):
+            continue
+        kwargs: Dict[str, Any] = {
+            "tenant": tenant,
+            "service_id": service_id,
+            emission.value_kwarg: _coerce_metric_value(emission.value_kwarg, raw),
+        }
+        if emission.language_from_source:
+            kwargs["language"] = source_lang
+        if emission.source_lang:
+            kwargs["source_lang"] = source_lang
+        if emission.target_lang:
+            kwargs["target_lang"] = target_lang
+        getattr(collector, emission.collector_method)(**kwargs)
 
 
 class ObservabilityMiddleware(BaseHTTPMiddleware):
@@ -63,35 +102,39 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
         method = request.method
         service_type = self._detect_service_type(path)
 
-        # Only read the body for POSTs to inference endpoints — that's the
-        # only place a body carries payload-size metrics worth extracting.
-        body_bytes: Optional[bytes] = None
-        if method == "POST" and _INFERENCE_PATH_RE.search(path):
-            try:
-                body_bytes = await request.body()
-            except Exception:
-                body_bytes = None
-                if self.config.debug:
-                    logger.debug("Failed to read request body for metrics", exc_info=True)
-
         if self.config.debug:
             logger.debug(f"Request: {method} {path} -> service_type={service_type}")
 
-        # Run the actual handler. All observability work happens AFTER the
-        # response is in hand so we never block the user.
-        response = await call_next(request)
+        trace_metrics: Optional[Dict[str, Any]] = None
+        body_bytes: Optional[bytes] = None
+
+        if self._should_analyze_request_body(request, method, path):
+            body_bytes, trace_metrics = await self._prepare_inference_request(
+                request, service_type
+            )
+
+        if body_bytes is not None:
+            response = await self._call_next_with_body(request, body_bytes, call_next)
+        else:
+            response = await call_next(request)
+
         duration = time.time() - start_time
 
-        # LLM (chat / chat-completions): the route always returns a plain
-        # JSONResponse, but Starlette's BaseHTTPMiddleware wraps it so the
-        # body is only readable by draining `body_iterator` (which destroys
-        # the original). Buffer once, rebuild the response, and pull the
-        # `usage` block (prompt/completion/total tokens + the model name).
+        if trace_metrics is None:
+            trace_metrics = getattr(request.state, "observability_payload_metrics", None)
+
+        # LLM (chat / chat-completions): token counts come from the upstream
+        # response `usage` block. Buffer the response body once when needed.
         llm_prompt_tokens = 0
         llm_completion_tokens = 0
         llm_total_tokens = 0
         llm_model = ""
-        if service_type == "llm":
+        if _has_llm_metrics(trace_metrics):
+            llm_prompt_tokens = int(trace_metrics.get("llm_prompt_tokens") or 0)
+            llm_completion_tokens = int(trace_metrics.get("llm_completion_tokens") or 0)
+            llm_total_tokens = int(trace_metrics.get("llm_total_tokens") or 0)
+            llm_model = str(trace_metrics.get("llm_model") or "")
+        elif service_type == "llm" or (trace_metrics or {}).get("service_type") == "llm":
             response, response_body_bytes = await self._buffer_response(response)
             (
                 llm_prompt_tokens,
@@ -100,23 +143,14 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
                 llm_model,
             ) = self._extract_llm_usage_from_body(response_body_bytes)
 
-        # tenant_id comes from the gateway-injected X-Tenant-Id header (set by
-        # auth-service /validate after verifying the bearer token; the gateway
-        # forwards it upstream). HTTP header names are case-insensitive, so
-        # this matches X-Tenant-Id / X-Tenant-ID / x-tenant-id.
-        # service_id is populated during request handling by model-management.
         tenant_label = (request.headers.get("X-Tenant-Id") or "").strip() or "unknown"
         service_id = getattr(request.state, "service_id", "") or ""
-        # LLM endpoints don't go through model-management; per spec the
-        # model name echoed in the response acts as the service identifier.
         if service_type == "llm" and llm_model:
             service_id = llm_model
+        elif trace_metrics and trace_metrics.get("service_id"):
+            service_id = str(trace_metrics.get("service_id") or service_id)
 
-        # Fire-and-forget: parse the body and emit metrics WITHOUT blocking
-        # the response. Holding the task in self._pending_tasks keeps it
-        # alive — asyncio.create_task only keeps a weak reference.
         task = asyncio.create_task(self._record_metrics(
-            body_bytes=body_bytes,
             path=path,
             method=method,
             service_type=service_type,
@@ -124,6 +158,7 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
             service_id=service_id,
             status_code=response.status_code,
             duration=duration,
+            trace_metrics=trace_metrics,
             llm_prompt_tokens=llm_prompt_tokens,
             llm_completion_tokens=llm_completion_tokens,
             llm_total_tokens=llm_total_tokens,
@@ -134,55 +169,81 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
 
         return response
 
+    async def _prepare_inference_request(
+        self,
+        request: Request,
+        path_service_type: str,
+    ) -> Tuple[Optional[bytes], Optional[Dict[str, Any]]]:
+        """Analyze JSON body, inject tracing headers, and cache metrics on state."""
+        body_bytes: Optional[bytes] = None
+        try:
+            body_bytes = await request.body()
+            if not body_bytes:
+                return None, None
+
+            payload = json.loads(body_bytes)
+            if not isinstance(payload, dict):
+                return body_bytes, None
+
+            analysis = analyze_payload(payload)
+            if path_service_type != "unknown" and analysis.get("service_type") == "unknown":
+                analysis["service_type"] = path_service_type
+
+            inject_tracing_headers(request.scope, analysis)
+            trace_metrics = build_observability_metrics(
+                analysis,
+                path_service_type=path_service_type,
+            )
+            request.state.observability_payload_metrics = trace_metrics
+            request.state.observability_payload_analysis = analysis
+
+            if self.config.debug:
+                logger.debug(
+                    "Injected tracing headers for %s (service_type=%s)",
+                    request.url.path,
+                    analysis.get("service_type"),
+                )
+            return body_bytes, trace_metrics
+        except json.JSONDecodeError:
+            return body_bytes, None
+        except Exception:
+            if self.config.debug:
+                logger.debug("Inference payload analysis failed", exc_info=True)
+            return body_bytes, None
+
+    @staticmethod
+    async def _call_next_with_body(request: Request, body: bytes, call_next):
+        async def receive():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        replayed = Request(request.scope, receive)
+        return await call_next(replayed)
+
+    @staticmethod
+    def _should_analyze_request_body(request: Request, method: str, path: str) -> bool:
+        if method.upper() not in {"POST", "PUT", "PATCH"}:
+            return False
+        path_lower = path.lower()
+        if not any(hint in path_lower for hint in INFERENCE_JSON_PATH_HINTS):
+            return False
+        content_type = (request.headers.get("content-type") or "").lower()
+        if content_type and "application/json" not in content_type:
+            return False
+        return True
+
     # ------------------------------------------------------------------
     # Path-based service detection.
     # ------------------------------------------------------------------
     @staticmethod
     def _detect_service_type(path: str) -> str:
-        """Detect service type from URL path.
-
-        Pure path-based; never inspects the body. The unified
-        ``/api/v1/inference`` endpoint resolves to ``"unknown"`` because the
-        task is only knowable from the body — dedicated per-task paths like
-        ``/nmt/inference`` resolve to a specific type.
-        """
-        path_lower = path.lower()
-        if any(p in path_lower for p in ("/translation", "/nmt", "/translate")):
-            return "translation"
-        if any(p in path_lower for p in ("/asr", "/transcribe", "/speech")):
-            return "asr"
-        if any(p in path_lower for p in ("/tts", "/synthesize")):
-            return "tts"
-        if any(p in path_lower for p in ("/ocr", "/text-recognition")):
-            return "ocr"
-        if any(p in path_lower for p in ("/transliteration", "/xlit", "/transliterate")):
-            return "transliteration"
-        if any(p in path_lower for p in ("/audio-lang-detection", "/audio-language-detection", "/audio-detect")):
-            return "audio_lang_detection"
-        if any(p in path_lower for p in ("/language-detection", "/lang-detect", "/detect-language")):
-            return "language_detection"
-        if any(p in path_lower for p in ("/language-diarization", "/language-diarization-compute-call")):
-            return "language_diarization"
-        if any(p in path_lower for p in ("/speaker-diarization", "/speaker-diarization-compute-call")):
-            return "speaker_diarization"
-        if any(p in path_lower for p in ("/ner", "/entity", "/entities")):
-            return "ner"
-        if any(p in path_lower for p in ("/speaker", "/speaker-enrollment", "/speaker-verification", "/speak")):
-            return "speaker_verification"
-        if any(p in path_lower for p in ("/llm", "/generate", "/chat", "/completion")):
-            return "llm"
-        if any(p in path_lower for p in ("/enterprise", "/health", "/metrics", "/config")):
-            return "enterprise"
-        if any(p in path_lower for p in ("/docs", "/openapi", "/redoc")):
-            return "documentation"
-        return "unknown"
+        """Detect service type from URL path via the shared task registry."""
+        return service_type_from_path(path)
 
     # ------------------------------------------------------------------
     # Background processing — runs AFTER the response is returned.
     # ------------------------------------------------------------------
     async def _record_metrics(
         self,
-        body_bytes: Optional[bytes],
         path: str,
         method: str,
         service_type: str,
@@ -190,38 +251,23 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
         service_id: str,
         status_code: int,
         duration: float,
+        trace_metrics: Optional[Dict[str, Any]] = None,
         llm_prompt_tokens: int = 0,
         llm_completion_tokens: int = 0,
         llm_total_tokens: int = 0,
         llm_model: str = "",
     ) -> None:
-        """Parse request body once and emit Prometheus metrics out-of-band."""
+        """Emit Prometheus metrics out-of-band."""
         try:
-            # Parse the body ONCE; reuse the dict for every extractor.
-            request_data: Optional[Dict[str, Any]] = None
-            if body_bytes:
-                try:
-                    request_data = json.loads(body_bytes.decode("utf-8"))
-                except Exception:
-                    if self.config.debug:
-                        logger.debug("Failed to parse inference body", exc_info=True)
-                    request_data = None
+            effective_service_type = service_type
+            if trace_metrics:
+                effective_service_type = str(
+                    trace_metrics.get("service_type") or service_type
+                )
+                payload_service_id = str(trace_metrics.get("service_id") or "").strip()
+                if payload_service_id:
+                    service_id = payload_service_id
 
-            # Both `service_id` and `serviceId` appear in inference payloads.
-            # Only override the request-state value when the payload provides
-            # a non-empty one. (LLM endpoints already got service_id=model
-            # from the caller — do not re-override from the request body.)
-            if isinstance(request_data, dict) and service_type != "llm":
-                cfg = request_data.get("config")
-                if isinstance(cfg, dict):
-                    payload_service_id = str(
-                        cfg.get("service_id") or cfg.get("serviceId") or ""
-                    ).strip()
-                    if payload_service_id:
-                        service_id = payload_service_id
-
-            # Request count + duration fire for every request, regardless of
-            # whether we extracted a payload metric.
             self.metrics_collector.track_request(
                 method=method,
                 endpoint=path,
@@ -231,10 +277,7 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
                 service_id=service_id,
             )
 
-            # LLM: token counts come from the inference engine's response
-            # `usage` block (extracted in dispatch). Skipped for streaming
-            # responses (no usage block).
-            if service_type == "llm" and (
+            if effective_service_type == "llm" and (
                 llm_prompt_tokens or llm_completion_tokens or llm_total_tokens
             ):
                 self.metrics_collector.track_llm_tokens(
@@ -248,10 +291,10 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
                 )
                 return
 
-            if isinstance(request_data, dict) and service_type in _BODY_METRIC_SERVICES:
-                self._track_payload_metrics(
-                    request_data=request_data,
-                    service_type=service_type,
+            if trace_metrics and effective_service_type in BODY_METRIC_SERVICE_TYPES:
+                self._emit_trace_payload_metrics(
+                    trace_metrics=trace_metrics,
+                    service_type=effective_service_type,
                     tenant=tenant,
                     service_id=service_id,
                 )
@@ -259,240 +302,32 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
             if self.config.debug:
                 logger.debug("Background metrics recording failed", exc_info=True)
 
-    def _track_payload_metrics(
+    def _emit_trace_payload_metrics(
         self,
-        request_data: Dict[str, Any],
+        trace_metrics: Dict[str, Any],
         service_type: str,
         tenant: str,
         service_id: str,
     ) -> None:
-        """Dispatch to per-service payload extractors using the already-parsed body."""
-        source_lang, target_lang = self._extract_languages(request_data)
+        """Emit Prometheus payload metrics from a pre-computed snapshot."""
+        emissions = SERVICE_TYPE_METRIC_EMISSIONS.get(service_type)
+        if not emissions:
+            return
+        source_lang = str(trace_metrics.get("source_lang") or "")
+        target_lang = str(trace_metrics.get("target_lang") or "")
         try:
-            if service_type == "tts":
-                chars = self._extract_input_characters(request_data)
-                if chars > 0:
-                    self.metrics_collector.track_tts_characters(
-                        language=source_lang,
-                        characters=chars,
-                        tenant=tenant,
-                        service_id=service_id,
-                    )
-            elif service_type == "translation":
-                chars = self._extract_input_characters(request_data)
-                if chars > 0:
-                    self.metrics_collector.track_nmt_characters(
-                        source_lang=source_lang,
-                        target_lang=target_lang,
-                        characters=chars,
-                        tenant=tenant,
-                        service_id=service_id,
-                    )
-            elif service_type == "asr":
-                seconds = self._extract_asr_audio_length(request_data)
-                if seconds > 0:
-                    self.metrics_collector.track_asr_audio_length(
-                        language=source_lang,
-                        audio_seconds=seconds,
-                        tenant=tenant,
-                        service_id=service_id,
-                    )
-            elif service_type == "ocr":
-                chars = self._extract_ocr_characters(request_data)
-                if chars > 0:
-                    self.metrics_collector.track_ocr_characters(
-                        characters=chars,
-                        tenant=tenant,
-                        service_id=service_id,
-                    )
-                kb = self._extract_ocr_image_size_kb(request_data)
-                if kb > 0:
-                    self.metrics_collector.track_ocr_image_size(
-                        image_size_kb=kb,
-                        tenant=tenant,
-                        service_id=service_id,
-                    )
-            elif service_type == "transliteration":
-                chars = self._extract_input_characters(request_data)
-                if chars > 0:
-                    self.metrics_collector.track_transliteration_characters(
-                        source_lang=source_lang,
-                        target_lang=target_lang,
-                        characters=chars,
-                        tenant=tenant,
-                        service_id=service_id,
-                    )
-            elif service_type == "language_detection":
-                chars = self._extract_input_characters(request_data)
-                if chars > 0:
-                    self.metrics_collector.track_language_detection_characters(
-                        characters=chars,
-                        tenant=tenant,
-                        service_id=service_id,
-                    )
-            elif service_type == "audio_lang_detection":
-                seconds = self._extract_asr_audio_length(request_data)
-                if seconds > 0:
-                    self.metrics_collector.track_audio_lang_detection_length(
-                        audio_seconds=seconds,
-                        tenant=tenant,
-                        service_id=service_id,
-                    )
-            elif service_type == "speaker_diarization":
-                seconds = self._extract_asr_audio_length(request_data)
-                if seconds > 0:
-                    self.metrics_collector.track_speaker_diarization_length(
-                        audio_seconds=seconds,
-                        tenant=tenant,
-                        service_id=service_id,
-                    )
-            elif service_type == "language_diarization":
-                seconds = self._extract_asr_audio_length(request_data)
-                if seconds > 0:
-                    self.metrics_collector.track_language_diarization_length(
-                        audio_seconds=seconds,
-                        tenant=tenant,
-                        service_id=service_id,
-                    )
-            elif service_type == "ner":
-                tokens = self._extract_ner_tokens(request_data)
-                if tokens > 0:
-                    self.metrics_collector.track_ner_tokens(
-                        tokens=tokens,
-                        tenant=tenant,
-                        service_id=service_id,
-                    )
+            _emit_payload_metrics(
+                self.metrics_collector,
+                trace_metrics,
+                emissions,
+                source_lang=source_lang,
+                target_lang=target_lang,
+                tenant=tenant,
+                service_id=service_id,
+            )
         except Exception:
             if self.config.debug:
-                logger.debug("Per-service metric extraction failed", exc_info=True)
-
-    # ------------------------------------------------------------------
-    # Pure extractors — operate on the already-parsed request_data dict.
-    # ------------------------------------------------------------------
-    @staticmethod
-    def _extract_languages(request_data: Dict[str, Any]) -> Tuple[str, str]:
-        """Return (source_language, target_language) from ``config.language``.
-
-        Empty strings when absent — Prometheus accepts "" label values, and
-        we explicitly want no hardcoded defaults like ``en``/``hi``.
-        """
-        cfg = request_data.get("config")
-        if not isinstance(cfg, dict):
-            return "", ""
-        lang = cfg.get("language")
-        if not isinstance(lang, dict):
-            return "", ""
-        src = str(lang.get("sourceLanguage") or "").strip()
-        tgt = str(lang.get("targetLanguage") or "").strip()
-        return src, tgt
-
-    @staticmethod
-    def _extract_input_characters(request_data: Dict[str, Any]) -> int:
-        """Sum lengths of ``source`` strings under ``input[]`` (or ``inputData.input[]``)."""
-        items = request_data.get("input")
-        if items is None:
-            inp = request_data.get("inputData")
-            if isinstance(inp, dict):
-                items = inp.get("input")
-        if not isinstance(items, list):
-            return 0
-        return sum(
-            len(item["source"])
-            for item in items
-            if isinstance(item, dict) and isinstance(item.get("source"), str)
-        )
-
-    @staticmethod
-    def _extract_ner_tokens(request_data: Dict[str, Any]) -> int:
-        """Word count across ``input[*].source``."""
-        items = request_data.get("input")
-        if not isinstance(items, list):
-            return 0
-        total = 0
-        for item in items:
-            if isinstance(item, dict):
-                src = item.get("source")
-                if isinstance(src, str):
-                    total += len(src.split())
-        return total
-
-    def _extract_asr_audio_length(self, request_data: Dict[str, Any]) -> float:
-        """Audio length in seconds from base64-encoded ``audio[*].audioContent``.
-
-        Tolerates both ``audio[]`` (direct) and ``inputData.audio[]`` shapes.
-        ``audioUri`` payloads are intentionally skipped — fetching would block
-        the event loop.
-        """
-        audio_list = request_data.get("audio")
-        if audio_list is None:
-            inp = request_data.get("inputData")
-            if isinstance(inp, dict):
-                audio_list = inp.get("audio")
-        if not isinstance(audio_list, list):
-            return 0.0
-        total = 0.0
-        for item in audio_list:
-            if not isinstance(item, dict):
-                continue
-            content = item.get("audioContent")
-            if isinstance(content, str):
-                total += self._calculate_audio_length_from_base64(content)
-            elif "audioUri" in item and self.config.debug:
-                logger.debug("audioUri detected — skipping (would block event loop)")
-        return total
-
-    def _extract_ocr_characters(self, request_data: Dict[str, Any]) -> int:
-        """Conservative estimate of extracted characters from ``image[*].imageContent``.
-
-        Heuristic: ~0.5% of the base64-encoded length becomes extracted text.
-        """
-        images = request_data.get("image")
-        if not isinstance(images, list):
-            return 0
-        total = 0
-        for item in images:
-            if not isinstance(item, dict):
-                continue
-            content = item.get("imageContent")
-            if isinstance(content, str):
-                total += len(content) // 200
-            elif "imageUri" in item and self.config.debug:
-                logger.debug("OCR imageUri detected — skipping download")
-        return total
-
-    @staticmethod
-    def _extract_ocr_image_size_kb(request_data: Dict[str, Any]) -> float:
-        """Image payload size in KB, corrected for base64 inflation.
-
-        base64 inflates the underlying bytes by ~4/3, so the decoded payload
-        is roughly ``len(content) * 3 / 4`` bytes. Using the raw base64 length
-        over-reports by ~33%.
-        """
-        images = request_data.get("image")
-        if not isinstance(images, list):
-            return 0.0
-        total_kb = 0.0
-        for item in images:
-            if not isinstance(item, dict):
-                continue
-            content = item.get("imageContent")
-            if isinstance(content, str):
-                total_kb += (len(content) * 3 / 4) / 1024
-        return total_kb
-
-    @staticmethod
-    def _calculate_audio_length_from_base64(base64_audio: str) -> float:
-        """Audio length in seconds from base64-encoded audio."""
-        try:
-            audio_data = base64.b64decode(base64_audio)
-            with wave.open(io.BytesIO(audio_data), "rb") as wav_file:
-                return wav_file.getnframes() / float(wav_file.getframerate())
-        except Exception:
-            # Fallback: estimate from raw size (16-bit @ 16kHz ≈ 32 KB/s).
-            try:
-                return len(base64.b64decode(base64_audio)) / 32000
-            except Exception:
-                return 0.0
+                logger.debug("Trace payload metric emission failed", exc_info=True)
 
     # ------------------------------------------------------------------
     # LLM response handling — buffer the JSON body and pull `usage`.
@@ -508,7 +343,6 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
         async for chunk in response.body_iterator:
             chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode())
         body = b"".join(chunks)
-        # Drop Content-Length — Response recomputes it from the buffered body.
         headers = {k: v for k, v in response.headers.items() if k.lower() != "content-length"}
         new_response = Response(
             content=body,
