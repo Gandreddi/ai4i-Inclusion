@@ -3,17 +3,18 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { showToast } from '../utils/toast';
+import { performLLMChat } from '../services/llmService';
 import {
-  performLLMChat,
   isLlmChatService,
   LLM_CHAT_DEFAULT_SOURCE_LANGUAGE,
   LLM_CHAT_DEFAULT_TARGET_LANGUAGE,
-} from '../services/llmService';
+} from '../constants/modelManagement';
 import { getWordCount } from '../utils/helpers';
 import { UseLLMReturn, LLMInferenceRequest } from '../types/llm';
 import { parseError, showError } from '../utils/errorHandler';
+import { MAX_LLM_TEXT_LENGTH } from '../constants/limits';
 
-const MAX_TEXT_LENGTH = 50000;
+const MAX_TEXT_LENGTH = MAX_LLM_TEXT_LENGTH;
 
 export const useLLM = (serviceId?: string): UseLLMReturn => {
   const useChatDefaults = isLlmChatService(serviceId);

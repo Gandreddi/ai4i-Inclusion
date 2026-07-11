@@ -28,7 +28,7 @@ import {
   getApiKeyInactiveReason,
   isApiKeyExpired,
   resolveApiKeyDisplayStatus,
-} from "../../config/constants";
+} from "../../constants";
 
 export interface ApiKeyTabProps {
   apiKeys: APIKeyResponse[];

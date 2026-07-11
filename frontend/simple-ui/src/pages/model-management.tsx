@@ -53,22 +53,24 @@ import { isRegistryReadOnlyUser } from "../utils/rbac";
 import { useSessionExpiry } from "../hooks/useSessionExpiry";
 import { parseError, showError } from "../utils/errorHandler";
 import { showToast } from "../utils/toast";
+import { LABELS } from "../constants/labels";
 import ConfirmDialog from "../components/common/ConfirmDialog";
 import { useAdminTableSurface } from "../components/common/TableControls";
 import AdminDataTable, {
-  DEFAULT_PAGE_SIZE_OPTIONS,
   TableSearchField,
   TableSelectField,
   type AdminTableColumn,
 } from "../components/common/AdminDataTable";
 import {
+  PAGINATION,
+  MODEL_TASK_TYPE_LIST,
   MODEL_VERSION,
   MODEL_VERSION_FILTER_LIST,
   formatModelTaskTypeLabel,
   formatModelVersionFilterLabel,
   formatModelVersionStatusLabel,
   isModelVersionStatusActive,
-} from "../config/constants";
+} from "../constants";
 import { useInferenceTypes } from "../hooks/useInferenceTypes";
 
 /** Registry UI model row — requires fields used in forms/tables. */
@@ -873,7 +875,7 @@ const ModelManagementPage: React.FC = () => {
                         getRowKey={(model) => model.modelId}
                         onRowClick={(model) => handleViewModel(model.modelId)}
                         paginate="client"
-                        pageSizeOptions={DEFAULT_PAGE_SIZE_OPTIONS}
+                        pageSizeOptions={PAGINATION.TABLE_PAGE_SIZE_OPTIONS}
                         isLoading={isLoading}
                         loadingMessage="Loading models..."
                         emptyMessage="No models in the registry yet."
@@ -1373,8 +1375,8 @@ const ModelManagementPage: React.FC = () => {
             </>
           )
         }
-        confirmLabel="Confirm"
-        cancelLabel="Cancel"
+        confirmLabel={LABELS.ACTIONS.CONFIRM}
+        cancelLabel={LABELS.ACTIONS.CANCEL}
         confirmColorScheme={confirmAction === "deprecate" ? "orange" : "green"}
         isConfirmLoading={updatingModelId === modelToConfirm?.modelId}
         confirmLoadingText={confirmAction === "deprecate" ? "Deprecating..." : "Activating..."}

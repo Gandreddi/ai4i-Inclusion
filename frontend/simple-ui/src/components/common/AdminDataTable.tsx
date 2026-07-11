@@ -34,14 +34,13 @@ import {
   TableSortHeader,
   useAdminTableSurface,
 } from "./TableControls";
+import { PAGINATION } from "../../constants/limits";
 import {
-  DEFAULT_PAGE_SIZE_OPTIONS,
   useAdminDataTable,
   useAdminDataTableServer,
   type UseAdminDataTableServerOptions,
 } from "../../hooks/useAdminDataTable";
 
-export { DEFAULT_PAGE_SIZE_OPTIONS } from "../../hooks/useAdminDataTable";
 export { useAdminDataTable, useAdminDataTableServer } from "../../hooks/useAdminDataTable";
 
 type SortDirection = "asc" | "desc";
@@ -266,7 +265,7 @@ export default function AdminDataTable<T>({
   filtersHeading = "Filters",
   paginate = "client",
   initialPageSize = 25,
-  pageSizeOptions = DEFAULT_PAGE_SIZE_OPTIONS,
+  pageSizeOptions = PAGINATION.TABLE_PAGE_SIZE_OPTIONS,
   serverPagination,
   isLoading = false,
   loadingMessage = "Loading…",
@@ -278,7 +277,7 @@ export default function AdminDataTable<T>({
   tableContainerProps,
   size = "sm",
   paginationPosition = "bottom",
-}: AdminDataTableProps<T>) {
+}: Readonly<AdminDataTableProps<T>>) {
   const { tableBg, tableHeaderBg, tableRowHoverBg, cardBg, borderColor } = useAdminTableSurface();
 
   const clientTable = useAdminDataTable(paginate === "client" ? items : [], {
